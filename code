@@ -1,0 +1,533 @@
+# 1. IMPORT REQUIRED LIBRARIES
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import time
+import json
+import joblib
+
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    classification_report,
+    ConfusionMatrixDisplay,
+    accuracy_score,
+    f1_score
+)
+
+# 2. CREATE OUTPUT DIRECTORY
+
+P = Path.cwd() / "fault_detection_results"
+P.mkdir(parents=True, exist_ok=True)
+
+print("Libraries imported successfully!")
+print("Output directory:", P)
+
+# Random seed for reproducibility
+
+rng = np.random.default_rng(42)
+
+# 3. DEFINE FAULT CATEGORIES
+
+labels = [
+    "Normal",
+    "Overvoltage",
+    "Undervoltage",
+    "Overcurrent",
+    "Overheating",
+    "Capacitor degradation"
+]
+
+features = [
+    "vin_V",
+    "vout_V",
+    "current_A",
+    "temperature_C",
+    "ripple_V"
+]
+
+rows = []
+
+# 4. GENERATE SYNTHETIC DATASET
+# Approximate steady-state buck converter model.
+# This is not a physical switching circuit simulation.
+
+print("\nGenerating dataset...")
+
+for k, label in enumerate(labels):
+
+    for i in range(1000):
+
+        # Input voltage and load resistance
+        vin = rng.normal(24, 1.2)
+        load = rng.uniform(1.5, 5)
+
+        # Duty cycle
+        duty = 12 / vin + rng.normal(0, 0.018)
+
+        # Overvoltage fault
+        if k == 1:
+            duty += rng.uniform(0.035, 0.15)
+
+        # Undervoltage fault
+        if k == 2:
+            duty -= rng.uniform(0.035, 0.15)
+
+        duty = np.clip(duty, 0, 1)
+
+        # Output voltage and current
+        v = vin * duty - rng.uniform(0.05, 0.25)
+        current = v / load
+
+        # Overcurrent fault
+        if k == 3:
+            current += rng.uniform(2, 6)
+
+        # Operating temperature
+        temp = 25 + 2.8 * current + rng.normal(0, 4)
+
+        # Overheating fault
+        if k == 4:
+            temp += rng.uniform(15, 55)
+
+        # Converter parameters
+        inductance = 100e-6
+        frequency = 100e3
+        cap = 220e-6
+        esr = 0.06
+
+        # Inductor ripple current
+        di = max(
+            0,
+            (vin - v) * duty / (inductance * frequency)
+        )
+
+        # Capacitor degradation fault
+        if k == 5:
+            cap *= rng.uniform(0.15, 0.65)
+            esr *= rng.uniform(2, 8)
+
+        # Output voltage ripple
+        ripple = max(
+            0,
+            di * (esr + 1 / (8 * frequency * cap))
+            + rng.normal(0, 0.035)
+        )
+
+        # Add measurement noise
+        rows.append([
+            vin,
+            v + rng.normal(0, 0.15),
+            current + rng.normal(0, 0.12),
+            temp,
+            ripple,
+            label
+        ])
+
+# 5. CREATE AND SAVE DATASET
+
+df = pd.DataFrame(
+    rows,
+    columns=features + ["fault"]
+)
+
+df = df.sample(
+    frac=1,
+    random_state=42
+).reset_index(drop=True)
+
+df.to_csv(P / "dataset.csv", index=False)
+
+print("\nDataset generated successfully!")
+print("Total samples:", len(df))
+
+print("\nFirst five samples:")
+print(df.head())
+
+print("\nFault distribution:")
+print(df["fault"].value_counts())
+
+# 6. VISUALIZE DATASET DISTRIBUTION
+
+plt.figure(figsize=(10, 5))
+
+df["fault"].value_counts().reindex(labels).plot(
+    kind="bar",
+    color="steelblue",
+    edgecolor="black"
+)
+
+plt.title("Distribution of Power Converter Faults")
+plt.xlabel("Fault Category")
+plt.ylabel("Number of Samples")
+plt.xticks(rotation=25, ha="right")
+plt.tight_layout()
+
+plt.savefig(
+    P / "dataset_distribution.png",
+    dpi=180
+)
+
+plt.show()
+plt.close()
+
+# 7. SPLIT DATASET INTO TRAINING AND TESTING SETS
+
+X = df[features]
+y = df["fault"]
+
+Xtr, Xte, ytr, yte = train_test_split(
+    X,
+    y,
+    test_size=0.25,
+    random_state=42,
+    stratify=y
+)
+
+print("\nTraining samples:", len(Xtr))
+print("Testing samples:", len(Xte))
+
+# 8. DEFINE MACHINE LEARNING MODELS
+
+models = {
+    "Decision tree": DecisionTreeClassifier(
+        max_depth=6,
+        min_samples_leaf=12,
+        random_state=42
+    ),
+
+    "Random forest": RandomForestClassifier(
+        n_estimators=80,
+        max_depth=10,
+        random_state=42,
+        n_jobs=1
+    )
+}
+
+results = {}
+
+# 9. TRAIN AND EVALUATE MODELS
+
+for name, model in models.items():
+
+    print("\n" + "=" * 60)
+    print("Training:", name)
+    print("=" * 60)
+
+    # Train model
+    training_start = time.perf_counter()
+
+    model.fit(Xtr, ytr)
+
+    training_time = (
+        time.perf_counter() - training_start
+    )
+
+    # Predict test data
+    pred = model.predict(Xte)
+
+    # Measure host inference time
+    start = time.perf_counter()
+
+    model.predict(Xte)
+
+    elapsed = (
+        (time.perf_counter() - start)
+        * 1e6 / len(Xte)
+    )
+
+    # Calculate performance metrics
+    accuracy = accuracy_score(yte, pred)
+
+    macro_f1 = f1_score(
+        yte,
+        pred,
+        average="macro"
+    )
+
+    results[name] = {
+        "accuracy": float(accuracy),
+        "macro_f1": float(macro_f1),
+        "training_time_seconds": float(training_time),
+        "batch_us_per_sample_host": float(elapsed)
+    }
+
+    print(f"Accuracy: {accuracy * 100:.2f}%")
+    print(f"Macro F1 Score: {macro_f1:.4f}")
+    print(f"Training Time: {training_time:.4f} seconds")
+    print(f"Host Inference Time: {elapsed:.4f} microseconds/sample")
+
+    # Classification report
+    print("\nClassification Report:")
+
+    print(
+        classification_report(
+            yte,
+            pred,
+            zero_division=0
+        )
+    )
+
+    report = classification_report(
+        yte,
+        pred,
+        output_dict=True,
+        zero_division=0
+    )
+
+    filename = name.replace(" ", "_")
+
+    pd.DataFrame(report).T.to_csv(
+        P / (filename + "_report.csv")
+    )
+
+    # 10. CONFUSION MATRIX
+
+    fig, ax = plt.subplots(figsize=(9, 7))
+
+    ConfusionMatrixDisplay.from_predictions(
+        yte,
+        pred,
+        labels=labels,
+        xticks_rotation=35,
+        cmap="Blues",
+        ax=ax
+    )
+
+    ax.set_title(name + " - Synthetic Test Set")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        P / (filename + "_confusion.png"),
+        dpi=180
+    )
+
+    plt.show()
+    plt.close()
+
+    # Save trained model
+    joblib.dump(
+        model,
+        P / (filename + ".joblib")
+    )
+
+    # Save actual and predicted values
+    pd.DataFrame({
+        "actual": yte.to_numpy(),
+        "predicted": pred
+    }).to_csv(
+        P / (filename + "_predictions.csv"),
+        index=False
+    )
+
+# 11. DECISION TREE STRUCTURE
+
+m = models["Decision tree"]
+t = m.tree_
+
+results["tree_nodes"] = int(t.node_count)
+results["tree_depth"] = int(t.max_depth)
+
+print("\nDecision Tree Information:")
+print("Number of nodes:", t.node_count)
+print("Maximum depth:", t.max_depth)
+
+# 12. EXPORT C++ MODEL FOR ESP32
+
+lines = [
+    "#pragma once",
+    "// Edge AI Power Converter Fault Detection",
+    "// Input order: " + ", ".join(features),
+    "inline const char* predict_fault(const float* x) {"
+]
+
+def emit(n, d):
+
+    pad = "  " * d
+
+    # Leaf node
+    if t.children_left[n] == -1:
+
+        predicted_class = m.classes_[
+            np.argmax(t.value[n])
+        ]
+
+        lines.append(
+            pad + 'return "' + str(predicted_class) + '";'
+        )
+
+        return
+
+    # Decision node
+    feature_index = t.feature[n]
+    threshold = t.threshold[n]
+
+    lines.append(
+        pad + f"if (x[{feature_index}] <= {threshold:.17g}) {{"
+    )
+
+    emit(t.children_left[n], d + 1)
+
+    lines.append(pad + "} else {")
+
+    emit(t.children_right[n], d + 1)
+
+    lines.append(pad + "}")
+
+emit(0, 1)
+
+lines.append("}")
+
+(P / "model.h").write_text(
+    "\n".join(lines) + "\n",
+    encoding="utf-8"
+)
+
+print("\nESP32 C++ model exported successfully!")
+
+# 13. SAVE PERFORMANCE METRICS
+
+(P / "metrics.json").write_text(
+    json.dumps(results, indent=2),
+    encoding="utf-8"
+)
+
+# 14. MODEL PERFORMANCE COMPARISON
+
+comparison = pd.DataFrame({
+    name: {
+        "Accuracy": values["accuracy"] * 100,
+        "Macro F1": values["macro_f1"] * 100
+    }
+
+    for name, values in results.items()
+
+    if isinstance(values, dict)
+}).T
+
+ax = comparison.plot(
+    kind="bar",
+    figsize=(9, 6),
+    color=["steelblue", "orange"],
+    edgecolor="black",
+    rot=0
+)
+
+ax.set_ylabel("Performance (%)")
+ax.set_xlabel("Machine Learning Model")
+ax.set_title("Decision Tree vs Random Forest")
+ax.set_ylim(0, 110)
+
+for container in ax.containers:
+
+    ax.bar_label(
+        container,
+        fmt="%.2f%%",
+        padding=3
+    )
+
+plt.legend(loc="lower right")
+plt.tight_layout()
+
+plt.savefig(
+    P / "model_comparison.png",
+    dpi=180
+)
+
+plt.show()
+plt.close()
+
+# 15. FEATURE IMPORTANCE GRAPH
+
+plt.figure(figsize=(9, 5))
+
+plt.barh(
+    features,
+    m.feature_importances_,
+    color="teal",
+    edgecolor="black"
+)
+
+plt.xlabel("Feature Importance")
+plt.ylabel("Input Features")
+plt.title("Decision Tree Feature Importance")
+plt.tight_layout()
+
+plt.savefig(
+    P / "feature_importance.png",
+    dpi=180
+)
+
+plt.show()
+plt.close()
+
+# 16. VISUALIZE SENSOR PARAMETERS FOR EACH FAULT
+
+for feature in features:
+
+    plt.figure(figsize=(11, 6))
+
+    data = [
+        df.loc[df["fault"] == label, feature].to_numpy()
+        for label in labels
+    ]
+
+    plt.boxplot(data)
+
+    plt.xticks(
+        range(1, len(labels) + 1),
+        labels,
+        rotation=25,
+        ha="right"
+    )
+
+    plt.title(feature + " Distribution Across Fault Categories")
+    plt.xlabel("Fault Category")
+    plt.ylabel(feature)
+    plt.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+
+    plt.savefig(
+        P / (feature + "_distribution.png"),
+        dpi=180
+    )
+
+    plt.show()
+    plt.close()
+
+# 17. TEST MODEL USING SAMPLE SENSOR READINGS
+
+sample = pd.DataFrame(
+    [[24.0, 12.0, 3.5, 35.0, 0.08]],
+    columns=features
+)
+
+print("\nSample Sensor Readings:")
+print(sample.to_string(index=False))
+
+for name, model in models.items():
+
+    prediction = model.predict(sample)[0]
+
+    print(name + " Prediction:", prediction)
+
+# 18. PRINT FINAL RESULTS
+
+print("\n" + "=" * 60)
+print("FINAL PROJECT RESULTS")
+print("=" * 60)
+
+print(json.dumps(results, indent=2))
+
+print("\nGenerated Files:")
+
+for file in sorted(P.iterdir()):
+    print(file.name)
+
+print("\nAll files saved in:", P.resolve())
+
+print("\nPROJECT COMPLETED SUCCESSFULLY!")
